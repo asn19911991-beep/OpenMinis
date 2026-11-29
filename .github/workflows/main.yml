@@ -1,0 +1,160 @@
+name: Build Android APK (armeabi-v7a / 32-bit)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-armv7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Go 1.25
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Install Android SDK components (API 36, CMake, NDK r28+)
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          NDK_PKG=$(sdkmanager --list | grep -oE 'ndk;28\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_PKG" ]; then
+            NDK_PKG="ndk;28.0.12433566"
+          fi
+          echo "Installing: platforms;android-36 cmake;3.22.1 $NDK_PKG"
+          sdkmanager "platforms;android-36" "cmake;3.22.1" "$NDK_PKG"
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          "$(go env GOPATH)/bin/gomobile" init
+
+      - name: Patch project for 32-bit (armeabi-v7a / armv7)
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          def replace_once(path_str, old, new):
+              p = Path(path_str)
+              text = p.read_text()
+              assert old in text, f"Missing expected text in {path_str}: {old}"
+              p.write_text(text.replace(old, new, 1))
+
+          # 1. Gradle abiFilters
+          replace_once(
+              "src/android/app/build.gradle.kts",
+              'abiFilters += listOf("arm64-v8a")',
+              'abiFilters += listOf("armeabi-v7a")',
+          )
+
+          # 2. Alpine rootfs URL (aarch64 -> armv7)
+          replace_once(
+              "scripts/prepare_android_sandbox.sh",
+              'releases/aarch64/alpine-minirootfs-${ALPINE_RELEASE}-aarch64.tar.gz',
+              'releases/armv7/alpine-minirootfs-${ALPINE_RELEASE}-armv7.tar.gz',
+          )
+
+          # 3. rclone gomobile target (arm64 -> arm)
+          replace_once(
+              "deps/build_rclone_android.sh",
+              '-target=android/arm64',
+              '-target=android/arm',
+          )
+
+          # 4. Kotlin sandbox ARCH & Alpine mirror probe
+          replace_once(
+              "src/android/app/src/main/java/com/openminis/app/sandbox/RootfsManager.kt",
+              'private const val ARCH = "aarch64"',
+              'private const val ARCH = "armv7"',
+          )
+          replace_once(
+              "src/android/app/src/main/java/com/openminis/app/ui/sandbox/MirrorSettingsScreen.kt",
+              'v3.21/main/aarch64/APKINDEX.tar.gz',
+              'v3.21/main/armv7/APKINDEX.tar.gz',
+          )
+
+          # 5. PRoot build script for armv7a + 32-bit loader
+          p = Path("deps/build_proot.sh")
+          t = p.read_text()
+          t = t.replace('jniLibs/arm64-v8a', 'jniLibs/armeabi-v7a', 1)
+          t = t.replace('ANDROID_ABI="arm64-v8a"', 'ANDROID_ABI="armeabi-v7a"', 1)
+          t = t.replace('NDK_TRIPLE="aarch64-linux-android"', 'NDK_TRIPLE="armv7a-linux-androideabi"', 1)
+          t = t.replace("grep -q 'aarch64'", "grep -q 'elf32-littlearm'", 1)
+          t = t.replace(
+              '"$OUTPUT_BIN:100000:aarch64"',
+              '"$OUTPUT_BIN:100000:elf32-littlearm"',
+              1,
+          )
+          t = t.replace(
+              '"$JNILIBS_BIN:100000:aarch64"',
+              '"$JNILIBS_BIN:100000:elf32-littlearm"',
+              1,
+          )
+          t = t.replace(
+              '"$JNILIBS_DIR/libproot-loader.so:4000:aarch64"',
+              '"$JNILIBS_DIR/libproot-loader.so:2000:elf32-littlearm"',
+              1,
+          )
+          t = t.replace(
+              'have64=$(shasum -a 256 "$JNILIBS_DIR/libproot-loader.so" 2>/dev/null | awk \'{print $1}\')',
+              'cp -f "$PROJECT_ROOT/src/android/app/src/main/jniLibs/arm64-v8a/libproot-loader32.so" "$JNILIBS_DIR/libproot-loader.so"\n'
+              '    cp -f "$PROJECT_ROOT/src/android/app/src/main/jniLibs/arm64-v8a/libproot-loader32.so" "$JNILIBS_DIR/libproot-loader32.so"\n'
+              '    have64=$(shasum -a 256 "$JNILIBS_DIR/libproot-loader.so" 2>/dev/null | awk \'{print $1}\')',
+              1,
+          )
+          t = t.replace('if [ "$have64" != "$want64" ]; then', 'if [ "$have64" != "$want32" ]; then', 1)
+          p.write_text(t)
+          print("All 32-bit patches applied successfully.")
+          EOF
+
+      - name: Prepare provider customization properties
+        run: |
+          cp src/android/app/provider-customization.properties.example \
+             src/android/app/provider-customization.properties
+
+      - name: Build PRoot (armeabi-v7a)
+        run: ./deps/build_proot.sh
+
+      - name: Prepare Alpine armv7 sandbox rootfs
+        run: ./scripts/prepare_android_sandbox.sh
+
+      - name: Build rclone.aar (android/arm)
+        run: |
+          ./deps/build_rclone_android.sh
+          mkdir -p src/android/app/libs
+          cp deps/build/rclone/rclone.aar src/android/app/libs/
+
+      - name: Build Release APK (armeabi-v7a)
+        working-directory: src/android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Package APK artifact
+        run: |
+          mkdir -p dist
+          APK_PATH=$(find src/android/app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          cp "$APK_PATH" dist/MinisApp-1.15-build37-armeabi-v7a.apk
+          ls -lh dist/
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MinisApp-armeabi-v7a
+          path: dist/MinisApp-1.15-build37-armeabi-v7a.apk
