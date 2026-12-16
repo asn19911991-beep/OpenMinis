@@ -2,6 +2,9 @@ name: Build Android APK (armeabi-v7a / 32-bit)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/android-gradle-memory
 
 jobs:
   build-armv7:
