@@ -78,14 +78,10 @@ object SeccompFallbackPolicy {
     val RETRYABLE_EXIT_CODES = setOf(132, 135, 139, 159)
 
     /**
-     * True when [exitCode] indicates death by one of the [RETRYABLE_EXIT_CODES]
-     * signals, the process lived less than [EARLY_DEATH_MS], and it emitted no
-     * output.
-     *
-     * The no-output condition matters as much as the timing: a program that
-     * already printed something has begun executing its own logic, so its
-     * crash is attributable to the program rather than to the loader. It also
-     * keeps the retry from duplicating any output the caller already surfaced.
+     * True for an early fatal-signal exit. Most signals require no output;
+     * SIGSYS is allowed to retry after output because the interactive shell
+     * may print its prompt before the seccomp filter kills it. The short
+     * startup window and one-retry guard still apply.
      *
      * @param exitCode process exit status, or null if it could not be observed
      *   (never retryable — we cannot tell what happened).
@@ -101,9 +97,13 @@ object SeccompFallbackPolicy {
         alreadyRetried: Boolean,
     ): Boolean {
         if (alreadyRetried) return false
-        if (producedOutput) return false
         if (exitCode == null || exitCode !in RETRYABLE_EXIT_CODES) return false
-        return durationMs < EARLY_DEATH_MS
+        if (durationMs >= EARLY_DEATH_MS) return false
+        // SIGSYS is direct evidence that the seccomp filter killed the child.
+        // A PTY shell can already have printed a prompt/startup command, so
+        // output must not suppress this one narrowly-scoped startup retry.
+        if (exitCode == 159) return true
+        return !producedOutput
     }
 
     /** Human-readable signal name for diagnostics; null when not a tracked code. */

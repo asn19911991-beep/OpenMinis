@@ -39,6 +39,18 @@ class SeccompFallbackPolicyTest {
     }
 
     @Test
+    fun `early SIGSYS retries even after the interactive prompt was printed`() {
+        // The PTY may emit a prompt or the auto-cd command before seccomp
+        // kills the shell. That output must not leave the terminal dead.
+        assertTrue(decide(exit = 159, ms = 300, output = true))
+    }
+
+    @Test
+    fun `late SIGSYS never retries even after output`() {
+        assertFalse(decide(exit = 159, ms = SeccompFallbackPolicy.EARLY_DEATH_MS, output = true))
+    }
+
+    @Test
     fun `SIGILL retries — a mis-mapped text segment lands on garbage instructions`() {
         assertTrue(decide(exit = 132, ms = 10))
     }
@@ -67,7 +79,7 @@ class SeccompFallbackPolicyTest {
     }
 
     @Test
-    fun `a crash after output never retries — the program had begun running`() {
+    fun `non-SIGSYS crash after output never retries`() {
         assertTrue(decide(exit = 139, ms = 40, output = false))
         assertFalse(decide(exit = 139, ms = 40, output = true))
     }
