@@ -1,0 +1,176 @@
+name: Build Android 1.16 APK (ARMv7 32-bit)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - build/android-1.16-armv7
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout 1.16 source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Go 1.25
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Install Android SDK components
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          NDK_PKG=$(sdkmanager --list | grep -oE 'ndk;28\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_PKG" ]; then NDK_PKG="ndk;28.0.12433566"; fi
+          sdkmanager "platforms;android-36" "cmake;3.22.1" "$NDK_PKG"
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          "$(go env GOPATH)/bin/gomobile" init
+
+      - name: Patch public 1.16 source for ARMv7
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace(path, old, new, count=1):
+              p = Path(path)
+              s = p.read_text()
+              if old not in s:
+                  raise SystemExit(f"Expected source text not found in {path}: {old!r}")
+              p.write_text(s.replace(old, new, count))
+
+          # Build identity: the uploaded official APK is 1.16 build 49.
+          replace("src/android/app/build.gradle.kts",
+                  "versionCode = 48", "versionCode = 49")
+          replace("src/android/app/build.gradle.kts",
+                  'versionName = "1.16-beta.10"', 'versionName = "1.16"')
+          replace("src/android/app/build.gradle.kts",
+                  'abiFilters += listOf("arm64-v8a")',
+                  'abiFilters += listOf("armeabi-v7a")')
+
+          # Alpine guest and PRoot asset names must agree with the 32-bit ABI.
+          replace("src/android/app/src/main/java/com/openminis/app/sandbox/RootfsManager.kt",
+                  'private const val ARCH = "aarch64"',
+                  'private const val ARCH = "armv7"')
+          replace("src/android/app/src/main/java/com/openminis/app/sandbox/RootfsManager.kt",
+                  'private const val PROOT_ASSET = "proot-aarch64"',
+                  'private const val PROOT_ASSET = "proot-armv7"')
+          replace("src/android/app/src/main/java/com/openminis/app/ui/sandbox/MirrorSettingsScreen.kt",
+                  "v3.21/main/aarch64/APKINDEX.tar.gz",
+                  "v3.21/main/armv7/APKINDEX.tar.gz")
+          replace("scripts/prepare_android_sandbox.sh",
+                  "releases/aarch64/alpine-minirootfs-${ALPINE_RELEASE}-aarch64.tar.gz",
+                  "releases/armv7/alpine-minirootfs-${ALPINE_RELEASE}-armv7.tar.gz")
+          replace("scripts/prepare_android_sandbox.sh",
+                  'PROOT_FILE="$ASSETS_DIR/proot-aarch64"',
+                  'PROOT_FILE="$ASSETS_DIR/proot-armv7"')
+
+          # Cross-compile PRoot for 32-bit ARM and package the Termux 32-bit loader.
+          p = Path("deps/build_proot.sh")
+          s = p.read_text()
+          s = s.replace("arm64-v8a", "armeabi-v7a")
+          s = s.replace("proot-aarch64", "proot-armv7")
+          s = s.replace('ANDROID_ABI="arm64-v8a"', 'ANDROID_ABI="armeabi-v7a"')
+          s = s.replace('NDK_TRIPLE="aarch64-linux-android"', 'NDK_TRIPLE="armv7a-linux-androideabi"')
+          s = s.replace("aarch64", "elf32-littlearm")
+          s = s.replace(
+              'local want64="44ef39c1e1a18c09f6e4c4b5d6f8bba82d30596598bd155ec162d05c5122ff04"',
+              'local want64="25f6bd90bc5a3d3088026289a0d3eaf3e502bd2b00e5cb74fadd9791132efa34"')
+          p.write_text(s)
+
+          # The public source keeps the known-good 32-bit Termux loader beside
+          # the arm64 loader. Install that 32-bit loader under the ABI directory
+          # so Android extracts it to nativeLibraryDir for the ARMv7 PRoot.
+          src = Path("src/android/app/src/main/jniLibs/arm64-v8a/libproot-loader32.so")
+          dst = Path("src/android/app/src/main/jniLibs/armeabi-v7a")
+          if not src.is_file():
+              raise SystemExit(f"Missing vendored 32-bit PRoot loader: {src}")
+          dst.mkdir(parents=True, exist_ok=True)
+          (dst / "libproot-loader.so").write_bytes(src.read_bytes())
+          (dst / "libproot-loader32.so").write_bytes(src.read_bytes())
+
+          # Build rclone for 32-bit ARM.
+          replace("deps/build_rclone_android.sh",
+                  "-target=android/arm64", "-target=android/arm")
+          print("ARMv7 source patches applied.")
+          PY
+
+      - name: Prepare provider customization
+        run: |
+          cp src/android/app/provider-customization.properties.example \
+             src/android/app/provider-customization.properties
+
+      - name: Build PRoot (ARMv7)
+        run: ./deps/build_proot.sh clean
+
+      - name: Prepare Alpine ARMv7 rootfs
+        run: ./scripts/prepare_android_sandbox.sh
+
+      - name: Build rclone AAR (Android ARM)
+        run: |
+          ./deps/build_rclone_android.sh
+          mkdir -p src/android/app/libs
+          cp deps/build/rclone/rclone.aar src/android/app/libs/
+
+      - name: Build Release APK
+        working-directory: src/android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Verify APK contains only ARMv7 native libraries
+        run: |
+          APK=$(find src/android/app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          test -n "$APK"
+          python3 - "$APK" <<'PY'
+          import sys, zipfile
+          apk = sys.argv[1]
+          with zipfile.ZipFile(apk) as z:
+              names = z.namelist()
+              native = [n for n in names if n.startswith("lib/") and n.endswith(".so")]
+              if not native:
+                  raise SystemExit("APK contains no native libraries")
+              bad = [n for n in native if not n.startswith("lib/armeabi-v7a/")]
+              if bad:
+                  raise SystemExit("Unexpected non-ARMv7 native libraries: " + ", ".join(bad))
+              required = {
+                  "lib/armeabi-v7a/libproot.so",
+                  "lib/armeabi-v7a/libproot-loader.so",
+                  "lib/armeabi-v7a/libgojni.so",
+              }
+              missing = sorted(required - set(native))
+              if missing:
+                  raise SystemExit("Missing required ARMv7 libraries: " + ", ".join(missing))
+              print(f"Verified {len(native)} ARMv7 native libraries in {apk}")
+              for n in native: print(n)
+          PY
+          mkdir -p dist
+          cp "$APK" dist/MinisApp-1.16-build49-armeabi-v7a.apk
+          sha256sum dist/MinisApp-1.16-build49-armeabi-v7a.apk
+
+      - name: Upload ARMv7 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MinisApp-1.16-build49-armeabi-v7a
+          path: dist/MinisApp-1.16-build49-armeabi-v7a.apk
+          if-no-files-found: error
